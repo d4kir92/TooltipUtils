@@ -143,9 +143,10 @@ TOUTSetup:SetScript("OnEvent", function(self, event, ...)
             ["icon"] = ICON,
             ["dbtab"] = TOUT,
             ["dbkey"] = "SHOWMINIMAPBUTTON",
-            ["vTT"] = {{format("|T%d:16:16:0:0|t TooltipUtils", ICON), "v" .. TooltipUtils:GetVersion()}, {TooltipUtils:Trans("LID_LEFTCLICK"), TooltipUtils:Trans("LID_OPENSETTINGS")}, {TooltipUtils:Trans("LID_RIGHTCLICK"), TooltipUtils:Trans("LID_HIDEMINIMAPBUTTON")}},
+            ["vTT"] = {{format("|T%d:16:16:0:0|t TooltipUtils", ICON), "v" .. TooltipUtils:GetVersion()}, {TooltipUtils:Trans("LID_LEFTCLICK"), TooltipUtils:Trans("LID_OPENSETTINGS")}, {TooltipUtils:Trans("LID_RIGHTCLICK"), TooltipUtils:Trans("LID_OPENSETTINGS")}, {TooltipUtils:Trans("LID_SHIFTRIGHTCLICK"), TooltipUtils:Trans("LID_HIDEMINIMAPBUTTON")}},
             ["funcL"] = function() TooltipUtils:ToggleSettings() end,
-            ["funcR"] = function()
+            ["funcR"] = function() TooltipUtils:ToggleSettings() end,
+            ["funcSR"] = function()
                 TooltipUtils:SV(TOUT, "SHOWMINIMAPBUTTON", false)
                 TooltipUtils:HideMMBtn("TooltipUtils")
                 TooltipUtils:MSG("Minimap Button is now hidden.")
