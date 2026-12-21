@@ -78,6 +78,7 @@ function TooltipUtils:InitSettings()
 
     tu_settings:SuspendLayout()
     tu_settings:AddSearch()
+    tu_settings:AddDiscordFooter("https://discord.gg/H4vPHky8W8")
     tu_settings:AddCategory({
         ["label"] = "LID_GENERAL",
         ["key"] = "GENERAL"
