@@ -37,6 +37,7 @@ invToSlot["INVTYPE_PROFESSION_GEAR"] = false
 local missingOnce = {}
 local queue = {}
 local queueRunning = false
+local rosterSyncToken = 0
 local msgPrefix = "TOTUD4"
 local lastInspect = 0
 local function IsSendSuccess(result)
@@ -61,19 +62,29 @@ local function IsRetryableSendResult(result)
     return false
 end
 
+local function HasGroupPeers(category)
+    if not IsInGroup then return false end
+    if category ~= nil then
+        if not IsInGroup(category) then return false end
+        if GetNumGroupMembers then return (GetNumGroupMembers(category) or 0) > 1 end
+        return true
+    end
+
+    if not IsInGroup() then return false end
+    if GetNumGroupMembers then return (GetNumGroupMembers() or 0) > 1 end
+    return true
+end
+
 function TooltipUtils:GetGroupChatType()
     if DEBUG then return "SAY" end
     if IsInRaid and IsInRaid() then return nil end
-    if IsInGroup then
-        if LE_PARTY_CATEGORY_INSTANCE and IsInGroup(LE_PARTY_CATEGORY_INSTANCE) then return "INSTANCE_CHAT" end
-        if LE_PARTY_CATEGORY_HOME then
-            if IsInGroup(LE_PARTY_CATEGORY_HOME) then return "PARTY" end
-            return nil
-        end
-
-        if IsInGroup() then return "PARTY" end
+    if LE_PARTY_CATEGORY_INSTANCE and HasGroupPeers(LE_PARTY_CATEGORY_INSTANCE) then return "INSTANCE_CHAT" end
+    if LE_PARTY_CATEGORY_HOME then
+        if HasGroupPeers(LE_PARTY_CATEGORY_HOME) then return "PARTY" end
+        return nil
     end
 
+    if HasGroupPeers(nil) then return "PARTY" end
     return nil
 end
 
@@ -82,15 +93,14 @@ function TooltipUtils:CanSendToChannel(chatType)
     if DEBUG and chatType == "SAY" then return true end
     if chatType == "PARTY" then
         if IsInRaid and IsInRaid() then return false end
-        if not IsInGroup then return false end
-        if LE_PARTY_CATEGORY_HOME then return not not IsInGroup(LE_PARTY_CATEGORY_HOME) end
-        return not not IsInGroup()
+        if LE_PARTY_CATEGORY_HOME then return HasGroupPeers(LE_PARTY_CATEGORY_HOME) end
+        return HasGroupPeers(nil)
     elseif chatType == "INSTANCE_CHAT" then
         if IsInRaid and IsInRaid() then return false end
-        if not IsInGroup or not LE_PARTY_CATEGORY_INSTANCE then return false end
-        return not not IsInGroup(LE_PARTY_CATEGORY_INSTANCE)
+        if not LE_PARTY_CATEGORY_INSTANCE then return false end
+        return HasGroupPeers(LE_PARTY_CATEGORY_INSTANCE)
     elseif chatType == "RAID" then
-        return IsInRaid ~= nil and not not IsInRaid()
+        return IsInRaid ~= nil and not not IsInRaid() and (not GetNumGroupMembers or (GetNumGroupMembers() or 0) > 1)
     elseif chatType == "GUILD" then
         return IsInGuild ~= nil and not not IsInGuild()
     end
@@ -120,15 +130,15 @@ function TooltipUtils:SendMsg(typ, key, value, chatType, target)
         TooltipUtils:DEB("SendMsg", message, chatType)
     end
 
-    if not TooltipUtils:CanSendToChannel(chatType) then return false, false end
-    if not C_ChatInfo or not C_ChatInfo.SendAddonMessage then return false, false end
-    if C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then return false, true end
+    if not TooltipUtils:CanSendToChannel(chatType) then return false, false, false end
+    if not C_ChatInfo or not C_ChatInfo.SendAddonMessage then return false, false, false end
+    if C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then return false, true, false end
     local callOk, result = pcall(C_ChatInfo.SendAddonMessage, msgPrefix, message, chatType, target)
-    if not callOk then return false, false end
-    if IsSendSuccess(result) then return true, false end
+    if not callOk then return false, false, true end
+    if IsSendSuccess(result) then return true, false, true end
     local retry = IsRetryableSendResult(result)
     if DEBUG then TooltipUtils:INFO("SendMsg FAILED", chatType, result, message) end
-    return false, retry
+    return false, retry, true
 end
 
 function TooltipUtils:QueueMsg(typ, key, value, chatType, target)
@@ -152,7 +162,7 @@ end
 function TooltipUtils:QueueThink(from)
     while #queue > 0 do
         local msgData = queue[1]
-        local ok, retry = TooltipUtils:SendMsg(msgData[1], msgData[2], msgData[3], msgData[4], msgData[5])
+        local ok, retry, attempted = TooltipUtils:SendMsg(msgData[1], msgData[2], msgData[3], msgData[4], msgData[5])
         if ok then
             tremove(queue, 1)
             if #queue > 0 then
@@ -169,6 +179,12 @@ function TooltipUtils:QueueThink(from)
             return
         else
             tremove(queue, 1)
+            if attempted then
+                local failedChannel = msgData[4]
+                for i = #queue, 1, -1 do
+                    if queue[i][4] == failedChannel then tremove(queue, i) end
+                end
+            end
         end
     end
 
@@ -515,8 +531,19 @@ function TooltipUtils:SendAllSlots()
     local chatType = TooltipUtils:GetGroupChatType()
     if not chatType then return end
     for i = 0, 23 do
-        TooltipUtils:QueueMsg("units/slots", i, TOUT["slots"][i], chatType)
+        local val = TOUT["slots"][i]
+        if val and val ~= "" then TooltipUtils:QueueMsg("units/slots", i, val, chatType) end
     end
+end
+
+function TooltipUtils:ScheduleRosterSync()
+    rosterSyncToken = rosterSyncToken + 1
+    local token = rosterSyncToken
+    if not TooltipUtils:GetGroupChatType() then return end
+    TooltipUtils:After(8, function()
+        if token ~= rosterSyncToken then return end
+        TooltipUtils:SendAllSlots()
+    end, "RosterSync")
 end
 
 function TooltipUtils:Init()
@@ -615,7 +642,7 @@ function TooltipUtils:Init()
     TooltipUtils:RegisterEvent(roster, "GROUP_ROSTER_UPDATE")
     TooltipUtils:OnEvent(roster, function(sel, event, ...)
         TooltipUtils:ClearGroupQueue()
-        TooltipUtils:SendAllSlots()
+        TooltipUtils:ScheduleRosterSync()
     end, "roster")
     local receiver = CreateFrame("Frame")
     TooltipUtils:RegisterEvent(receiver, "CHAT_MSG_ADDON")
