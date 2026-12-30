@@ -38,6 +38,8 @@ local missingOnce = {}
 local queue = {}
 local queueRunning = false
 local rosterSyncToken = 0
+local hasPartyPeer = false
+local peerSentFullSync = false
 local msgPrefix = "TOTUD4"
 local lastInspect = 0
 local function IsSendSuccess(result)
@@ -530,20 +532,126 @@ end
 function TooltipUtils:SendAllSlots()
     local chatType = TooltipUtils:GetGroupChatType()
     if not chatType then return end
+    if not hasPartyPeer and not DEBUG then return end
+    local chunk = {}
+    local chunkLen = 0
+    local batchIndex = 1
     for i = 0, 23 do
         local val = TOUT["slots"][i]
-        if val and val ~= "" then TooltipUtils:QueueMsg("units/slots", i, val, chatType) end
+        if val and val ~= "" then
+            local part = i .. "=" .. val
+            local addLen = #part + (chunkLen > 0 and 1 or 0)
+            if chunkLen > 0 and chunkLen + addLen > 220 then
+                TooltipUtils:QueueMsg("units/slots", "batch" .. batchIndex, table.concat(chunk, ","), chatType)
+                batchIndex = batchIndex + 1
+                chunk = {}
+                chunkLen = 0
+                addLen = #part
+            end
+
+            tinsert(chunk, part)
+            chunkLen = chunkLen + addLen
+        end
     end
+
+    if chunkLen > 0 then TooltipUtils:QueueMsg("units/slots", "batch" .. batchIndex, table.concat(chunk, ","), chatType) end
+end
+
+function TooltipUtils:SendPartySync(chatType)
+    chatType = chatType or TooltipUtils:GetGroupChatType()
+    if not chatType then return end
+    if not hasPartyPeer and not DEBUG then return end
+    peerSentFullSync = true
+    TooltipUtils:QueueMsg("units", "maxxp", UnitXPMax("player"), chatType)
+    TooltipUtils:QueueMsg("units", "curxp", UnitXP("player"), chatType)
+    TooltipUtils:SendAllSlots()
 end
 
 function TooltipUtils:ScheduleRosterSync()
     rosterSyncToken = rosterSyncToken + 1
     local token = rosterSyncToken
-    if not TooltipUtils:GetGroupChatType() then return end
+    if not TooltipUtils:GetGroupChatType() then
+        hasPartyPeer = false
+        peerSentFullSync = false
+        return
+    end
+
     TooltipUtils:After(8, function()
         if token ~= rosterSyncToken then return end
-        TooltipUtils:SendAllSlots()
+        local chatType = TooltipUtils:GetGroupChatType()
+        if not chatType then return end
+        TooltipUtils:QueueMsg("peer", "hello", "1", chatType)
     end, "RosterSync")
+end
+
+local function ResolveSenderGUID(sender, target)
+    local guid = target and UnitGUID(target) or nil
+    if guid then return guid end
+    if not sender then return nil end
+    guid = UnitGUID(sender)
+    if guid then return guid end
+    local shortName = strsplit("-", sender)
+    if shortName then
+        guid = UnitGUID(shortName)
+        if guid then return guid end
+    end
+
+    for i = 1, 4 do
+        local unit = "party" .. i
+        if UnitExists(unit) then
+            local fullName = GetUnitName and GetUnitName(unit, true) or nil
+            local baseName = UnitName(unit)
+            if fullName == sender or baseName == sender or (shortName and baseName == shortName) then return UnitGUID(unit) end
+        end
+    end
+
+    return nil
+end
+
+function TooltipUtils:HandleAddonMessage(prefix, message, chatTyp, sender, target)
+    if prefix ~= msgPrefix then return end
+    local guid = ResolveSenderGUID(sender, target)
+    if not guid then return end
+    local isOther = guid ~= UnitGUID("player")
+    local typ, key, value = strsplit(";", message)
+    if DEBUG then TooltipUtils:DEB("RECEIVE", "guid", guid, "typ", typ, "key", key, "value", value) end
+    if isOther and (chatTyp == "PARTY" or chatTyp == "INSTANCE_CHAT") then hasPartyPeer = true end
+    if typ == "peer" then
+        if not isOther then return end
+        local chatType = TooltipUtils:GetGroupChatType()
+        if not chatType then return end
+        if key == "hello" then
+            TooltipUtils:QueueMsg("peer", "ack", "1", chatType)
+            TooltipUtils:SendPartySync(chatType)
+        elseif key == "ack" and not peerSentFullSync then
+            TooltipUtils:SendPartySync(chatType)
+        end
+
+        return
+    end
+
+    TOUT["units"] = TOUT["units"] or {}
+    TOUT["units"][guid] = TOUT["units"][guid] or {}
+    if typ == "units" then
+        TOUT["units"][guid][key] = value
+    elseif typ == "units/slots" then
+        TOUT["units"][guid]["slots"] = TOUT["units"][guid]["slots"] or {}
+        if key and string.sub(key, 1, 5) == "batch" then
+            if not value or value == "" then return end
+            for pair in string.gmatch(value, "[^,]+") do
+                local sKey, sVal = string.match(pair, "^(%d+)=(.+)$")
+                if sKey and sVal then TOUT["units"][guid]["slots"][tonumber(sKey)] = tonumber(sVal) or sVal end
+            end
+        elseif key ~= "all" then
+            local slotNum = tonumber(key)
+            if not slotNum then return end
+            if value == nil or value == "" then
+                TOUT["units"][guid]["slots"][slotNum] = nil
+            else
+                TOUT["units"][guid]["slots"][slotNum] = tonumber(value) or value
+            end
+        end
+    end
 end
 
 function TooltipUtils:Init()
@@ -635,7 +743,7 @@ function TooltipUtils:Init()
         end
 
         local chatType = TooltipUtils:GetGroupChatType()
-        if chatType then TooltipUtils:QueueMsg("units/slots", slot, TOUT["slots"][slot], chatType) end
+        if chatType and (hasPartyPeer or DEBUG) then TooltipUtils:QueueMsg("units/slots", slot, TOUT["slots"][slot], chatType) end
     end, "equip")
 
     local roster = CreateFrame("Frame")
@@ -646,24 +754,8 @@ function TooltipUtils:Init()
     end, "roster")
     local receiver = CreateFrame("Frame")
     TooltipUtils:RegisterEvent(receiver, "CHAT_MSG_ADDON")
-    TooltipUtils:OnEvent(receiver, function(sel, event, prefix, message, chatTyp, sender, target, ...)
-        if prefix == msgPrefix then
-            local guid = UnitGUID(target)
-            if guid then
-                local typ, key, value = strsplit(";", message)
-                if DEBUG then TooltipUtils:DEB("RECEIVE", "guid", guid, "typ", typ, "key", key, "value", value) end
-                TOUT["units"] = TOUT["units"] or {}
-                TOUT["units"][guid] = TOUT["units"][guid] or {}
-                if typ == "units" then
-                    TOUT["units"][guid][key] = value
-                elseif typ == "units/slots" then
-                    if key ~= "all" then
-                        TOUT["units"][guid]["slots"] = TOUT["units"][guid]["slots"] or {}
-                        TOUT["units"][guid]["slots"][tonumber(key)] = tonumber(value)
-                    end
-                end
-            end
-        end
+    TooltipUtils:OnEvent(receiver, function(sel, event, prefix, message, chatTyp, sender, target)
+        TooltipUtils:HandleAddonMessage(prefix, message, chatTyp, sender, target)
     end, "receiver")
 
     local maxxp = UnitXPMax("player")
@@ -674,18 +766,16 @@ function TooltipUtils:Init()
         local curMaxXP = UnitXPMax("player")
         if maxxp ~= curMaxXP then
             maxxp = curMaxXP
-            if chatType then TooltipUtils:QueueMsg("units", "maxxp", curMaxXP, chatType) end
+            if chatType and (hasPartyPeer or DEBUG) then TooltipUtils:QueueMsg("units", "maxxp", curMaxXP, chatType) end
         end
 
-        if chatType then TooltipUtils:QueueMsg("units", "curxp", UnitXP("player"), chatType) end
+        if chatType and (hasPartyPeer or DEBUG) then TooltipUtils:QueueMsg("units", "curxp", UnitXP("player"), chatType) end
     end, "xpgain")
 
     TooltipUtils:After(2, function()
         local chatType = TooltipUtils:GetGroupChatType()
         if not chatType then return end
-        TooltipUtils:QueueMsg("units", "maxxp", UnitXPMax("player"), chatType)
-        TooltipUtils:QueueMsg("units", "curxp", UnitXP("player"), chatType)
-        TooltipUtils:SendAllSlots()
+        TooltipUtils:QueueMsg("peer", "hello", "1", chatType)
     end, "INIT")
 end
 
